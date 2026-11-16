@@ -1,0 +1,32 @@
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local environments and secrets
+.venv/
+venv/
+.env
+
+# OS files
+.DS_Store
+
+# Local computer-vision datasets and checkpoints
+computer-vision/data/
+computer-vision/datasets/
+computer-vision/checkpoints/
+computer-vision/**/*.pth
+computer-vision/**/*.pt
+
+# GreenWardrobe demo assets allowed in Git
+!computer-vision/checkpoints/
+computer-vision/checkpoints/*
+!computer-vision/checkpoints/demo_initialized.pth
+
+!computer-vision/data/
+!computer-vision/data/demo/
+!computer-vision/data/demo/demo_labels.txt
+
+# Exclude demo dataset manifest and other local data
+computer-vision/data/demo/*
+!computer-vision/data/demo/demo_labels.txt
