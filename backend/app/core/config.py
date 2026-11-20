@@ -43,7 +43,7 @@ class Settings(BaseSettings):
         description="Google Gemini API key obtained from Google AI Studio"
     )
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
-    GEMINI_TIMEOUT_SECONDS: int = 30
+    GEMINI_TIMEOUT_SECONDS: int = 12
 
     model_config = SettingsConfigDict(
         env_file=(".env", "backend/.env"),

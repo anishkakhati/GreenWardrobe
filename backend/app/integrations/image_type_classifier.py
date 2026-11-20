@@ -183,33 +183,38 @@ class HeuristicImageTypeClassifier(BaseImageTypeClassifier):
         h, w = arr.shape[:2]
         reasoning: List[str] = []
 
-        # Signal 1: grayscale (luminance) global standard deviation
+        # Signal 1: grayscale (luminance) global standard deviation & dark text pixel ratio
         gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
         gray_std = float(np.std(gray))
+        dark_ratio = float(np.mean(gray < 110))
 
-        # Signal 2: white/near-white pixel ratio
-        # A pixel is "light" if all channels > 200 (out of 255)
-        light_mask = np.all(arr > 200, axis=2)
+        # Signal 2: white/near-white pixel ratio (full image vs center 50% crop)
+        light_mask = np.all(arr > 175, axis=2)
         light_ratio = float(light_mask.sum()) / (h * w)
 
-        # Signal 3: Laplacian (edge) variance — proxy for text sharpness
+        ch_start, ch_end = int(h * 0.25), int(h * 0.75)
+        cw_start, cw_end = int(w * 0.25), int(w * 0.75)
+        center_arr = arr[ch_start:ch_end, cw_start:cw_end]
+        center_light_mask = np.all(center_arr > 175, axis=2)
+        center_light_ratio = float(center_light_mask.sum()) / (center_arr.shape[0] * center_arr.shape[1])
+
+        # Signal 3: Color Saturation / RGB spread (Care labels are monochrome black/white)
+        color_diff = float(np.mean(np.abs(arr[:, :, 0] - arr[:, :, 1]) + np.abs(arr[:, :, 1] - arr[:, :, 2])))
+
+        # Signal 4: Laplacian (edge) variance — proxy for text sharpness
         lap_var = self._laplacian_variance(gray)
 
-        # Signal 4: aspect ratio — labels tend to be portrait or square
-        aspect = w / h if h > 0 else 1.0  # > 1 → landscape; < 1 → portrait
+        # Signal 5: aspect ratio — care labels tend to be portrait or square
+        aspect = w / h if h > 0 else 1.0
 
-        reasoning.append(
-            f"Gray std={gray_std:.1f} (labels: low-moderate texture variation)"
-        )
-        reasoning.append(
-            f"Light pixel ratio={light_ratio:.2f} (labels: high, garments: low)"
-        )
-        reasoning.append(
-            f"Laplacian variance={lap_var:.1f} (text edges are sharp and concentrated)"
-        )
-        reasoning.append(
-            f"Aspect ratio={aspect:.2f} (labels: ≤1.2, garments: varies)"
-        )
+        effective_light_ratio = max(light_ratio, center_light_ratio * 0.9)
+        has_text_ink = dark_ratio > 0.015
+
+        reasoning.append(f"Gray std={gray_std:.1f}, Dark text ratio={dark_ratio:.3f}")
+        reasoning.append(f"Light ratio={light_ratio:.2f}, Center light ratio={center_light_ratio:.2f}")
+        reasoning.append(f"Color spread={color_diff:.1f} (labels: <10 monochrome, garments: >10 colored)")
+        reasoning.append(f"Laplacian variance={lap_var:.1f} (text edges: >75)")
+        reasoning.append(f"Aspect ratio={aspect:.2f} (labels: <=1.2)")
 
         # Check for uniform / featureless image (e.g. solid color or flat gray)
         if gray_std < 10.0 and lap_var < 50.0:
@@ -230,53 +235,57 @@ class HeuristicImageTypeClassifier(BaseImageTypeClassifier):
         label_score = 0.0
         total_weight = 0.0
 
-        # Signal 1: Light pixel ratio (strongest indicator of white/light label ribbon)
-        w1 = 4.0
-        if light_ratio > 0.50:
+        # Signal 1: Edge sharpness & text ink presence (printed text characters on label) — PRIMARY INDICATOR
+        w1 = 4.5
+        if lap_var > 110.0 and effective_light_ratio > 0.25 and has_text_ink:
             label_score += w1 * 1.0
-        elif light_ratio > 0.25:
-            label_score += w1 * ((light_ratio - 0.25) / 0.25)
+        elif lap_var > 60.0 and effective_light_ratio > 0.20 and has_text_ink:
+            label_score += w1 * 0.5
+        else:
+            # Low edge variance or missing text ink = garment surface (white t-shirt / fabric)
+            label_score += 0.0
         total_weight += w1
 
-        # Signal 2: Edge sharpness (text characters on labels create sharp edges)
-        w2 = 2.0
-        if lap_var > 150.0:
-            label_score += w2 * 0.8
-        elif lap_var > 50.0:
-            label_score += w2 * 0.4
+        # Signal 2: Light pixel ratio (care label background)
+        w2 = 2.5
+        if effective_light_ratio > 0.45:
+            label_score += w2 * 1.0
+        elif effective_light_ratio > 0.20:
+            label_score += w2 * ((effective_light_ratio - 0.20) / 0.25)
         total_weight += w2
 
-        # Signal 3: Aspect ratio (care labels tend to be portrait or square, ≤ 1.1)
-        w3 = 1.0
-        if aspect <= 1.1:
-            label_score += w3 * 0.8
-        elif aspect <= 1.4:
-            label_score += w3 * 0.4
+        # Signal 3: Monochrome / Color spread check (Labels are black & white)
+        w3 = 3.5
+        if color_diff < 8.0:
+            label_score += w3 * 1.0
+        elif color_diff < 14.0:
+            label_score += w3 * ((14.0 - color_diff) / 6.0)
+        else:
+            # High color spread = colored garment (jeans, dress, colored fabric with graphic print)
+            label_score -= w3 * 0.5
         total_weight += w3
 
-        # Signal 4: Text contrast on light background
-        w4 = 1.5
-        if light_ratio > 0.30 and 25.0 <= gray_std <= 125.0:
-            label_score += w4 * 1.0
-        elif light_ratio <= 0.20:
-            label_score += 0.0
+        # Signal 4: Aspect ratio
+        w4 = 1.0
+        if aspect <= 1.1:
+            label_score += w4 * 0.8
+        elif aspect <= 1.3:
+            label_score += w4 * 0.4
         total_weight += w4
 
         # Normalize to [0, 1]
+        label_score = max(0.0, label_score)
         raw_label_prob = label_score / total_weight if total_weight > 0 else 0.5
 
-        # Map to confidence and type:
-        # raw_label_prob > 0.5 → LABEL; < 0.5 → GARMENT
+        # Map to confidence and type
         if raw_label_prob >= 0.5:
             image_type = IMAGE_TYPE_LABEL
-            confidence = 0.5 + (raw_label_prob - 0.5)
+            confidence = 0.5 + (raw_label_prob - 0.5) * 1.2
         else:
             image_type = IMAGE_TYPE_GARMENT
-            confidence = 0.5 + (0.5 - raw_label_prob)
+            confidence = 0.5 + (0.5 - raw_label_prob) * 2.5
 
-        # Clamp
-        confidence = float(min(max(confidence, 0.0), 1.0))
-
+        confidence = float(min(max(confidence, 0.0), 0.98))
         above = confidence >= self._threshold
         final_type = image_type if above else IMAGE_TYPE_UNKNOWN
 
@@ -329,4 +338,4 @@ _default_classifier = HeuristicImageTypeClassifier(
 
 def get_default_classifier() -> BaseImageTypeClassifier:
     """Return the global default image-type classifier instance."""
-    return _default_classifier
+    return HeuristicImageTypeClassifier(confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD)

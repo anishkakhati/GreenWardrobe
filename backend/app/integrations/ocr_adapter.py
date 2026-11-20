@@ -1,12 +1,15 @@
-"""OCR Adapter integrating Harshit Upadhyay's Clothing Label OCR module.
-
-Connects the actual composition parsing logic, OpenCV image preprocessing,
-and EasyOCR engine from origin/feature/-clothing-label-ocr.
-"""
-
 import asyncio
+import os
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import numpy as np
+
+# Set threading limits BEFORE importing easyocr or PyTorch to prevent C-extension OpenMP deadlocks on macOS ARM64
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 from app.core.exceptions import OCRProcessingError
 from app.core.logging import logger
@@ -36,8 +39,20 @@ class OCRAdapter(BaseOCRAdapter):
         self._easyocr_available = False
         self._initialized = False
 
+    def _check_local_model_weights(self) -> bool:
+        """Check whether required EasyOCR craft and recognition weights exist locally."""
+        home_dir = Path.home() / ".EasyOCR" / "model"
+        craft_path = home_dir / "craft_mlt_25k.pth"
+        rec_path = home_dir / "english_g2.pth"
+        return craft_path.is_file() and rec_path.is_file()
+
+    def _init_reader_worker(self):
+        """Worker function running EasyOCR Reader initialization."""
+        import easyocr
+        return easyocr.Reader(["en"], gpu=False, download_enabled=True)
+
     def _ensure_reader(self) -> None:
-        """Lazy-load the EasyOCR reader on first execution to avoid slow app startup."""
+        """Lazy-load the EasyOCR reader with strict 5-second initialization timeout."""
         if self._initialized:
             return
 
@@ -48,11 +63,25 @@ class OCRAdapter(BaseOCRAdapter):
 
         try:
             import easyocr
-            logger.info("Initializing EasyOCR reader for English care labels (CPU/auto)...")
-            self._reader = easyocr.Reader(["en"], gpu=False)
-            self._easyocr_available = True
+            import concurrent.futures
+
+            has_weights = self._check_local_model_weights()
+            if not has_weights:
+                logger.warning(
+                    "EasyOCR model weights (craft_mlt_25k.pth / english_g2.pth) not found in ~/.EasyOCR/model/. "
+                    "Downloading on first initialization..."
+                )
+
+            logger.info("Initializing EasyOCR reader for English care labels (CPU/auto, max 5s timeout)...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(self._init_reader_worker)
+                self._reader = future.result(timeout=5.0)
+                self._easyocr_available = True
         except ImportError:
             logger.warning("EasyOCR package is not installed. OCR will run in parser-only mode.")
+            self._easyocr_available = False
+        except concurrent.futures.TimeoutError:
+            logger.warning("EasyOCR model initialization timed out (exceeded 5.0s limit). Falling back to parser-only mode.")
             self._easyocr_available = False
         except Exception as e:
             logger.warning("EasyOCR model initialization failed: %s", str(e))
