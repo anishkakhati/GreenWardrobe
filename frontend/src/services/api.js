@@ -3,7 +3,7 @@ import { adaptBackendResponse } from "./responseAdapter.js";
 const configuredBaseUrl = import.meta.env?.VITE_API_BASE_URL || "http://localhost:8000";
 export const API_BASE_URL = configuredBaseUrl.replace(/\/$/, "");
 
-export async function analyzeClothingImage(imageFile) {
+export async function analyzeClothingImage(imageFile, { signal, timeoutMs = 45000 } = {}) {
   if (!(typeof File !== "undefined" && imageFile instanceof File) && !(typeof Blob !== "undefined" && imageFile instanceof Blob)) {
     throw new Error("Choose an image file to analyze.");
   }
@@ -11,11 +11,36 @@ export async function analyzeClothingImage(imageFile) {
   const formData = new FormData();
   formData.append("image", imageFile);
 
+  const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  let timedOut = false;
+
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", abortFromCaller, { once: true });
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}/api/v1/analyze`, { method: "POST", body: formData });
-  } catch {
+    response = await fetch(`${API_BASE_URL}/api/v1/analyze`, {
+      method: "POST",
+      body: formData,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err.name === "AbortError" || controller.signal.aborted) {
+      if (timedOut) {
+        throw new Error(`Analysis request timed out after ${Math.round(timeoutMs / 1000)} seconds. Please try again or upload a smaller image.`);
+      }
+      throw new Error("Analysis request was cancelled.");
+    }
     throw new Error(`Cannot reach the GreenWardrobe backend at ${API_BASE_URL}. Start the API and try again.`);
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", abortFromCaller);
   }
 
   const payload = await response.json().catch(() => null);

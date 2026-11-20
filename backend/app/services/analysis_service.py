@@ -21,12 +21,14 @@ GeminiService.explain_analysis()               ← optional explanation
 AnalysisResponse
 """
 
+import asyncio
 from typing import Any, Optional
 
 from fastapi import UploadFile
 
 from app.core.exceptions import ImageClassificationError, ImageValidationError
 from app.core.logging import logger
+from app.core.config import settings
 from app.integrations.image_type_classifier import (
     IMAGE_TYPE_GARMENT,
     IMAGE_TYPE_LABEL,
@@ -92,12 +94,20 @@ class AnalysisService:
         proc_image: Optional[ProcessedImage] = None
 
         try:
-            # ── Step 1: Validate & process upload ──────────────────────────
-            proc_image = await image_service.validate_and_process_upload(image_file)
+            # ── Step 1: Validate & process upload (CPU offloaded to thread) ──────
+            contents = await image_file.read(settings.MAX_UPLOAD_SIZE_BYTES + 1)
+            proc_image = await asyncio.to_thread(
+                image_service.process_image,
+                data=contents,
+                filename=image_file.filename,
+                content_type=image_file.content_type,
+            )
 
-            # ── Step 2: Classify image type ────────────────────────────────
+            # ── Step 2: Classify image type (CPU offloaded to thread) ────────────
             classifier = classifier_instance or self._classifier
-            classification: ClassificationResult = classifier.classify(proc_image)
+            classification: ClassificationResult = await asyncio.to_thread(
+                classifier.classify, proc_image
+            )
 
             logger.info(
                 "Image '%s' classified as %s (confidence=%.3f, classifier=%s)",
