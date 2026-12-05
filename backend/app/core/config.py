@@ -4,7 +4,7 @@ Manages all environment variables, CORS settings, upload limits,
 and external AI service configurations.
 """
 
-from typing import List, Union
+from typing import Any, List, Union
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     # CORS configuration
     # Can be provided in .env as comma-separated string or JSON list
-    ALLOWED_ORIGINS: List[str] = [
+    ALLOWED_ORIGINS: Union[List[str], str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:3000",
@@ -54,19 +54,31 @@ class Settings(BaseSettings):
 
     @field_validator("ALLOWED_ORIGINS", mode="before")
     @classmethod
-    def assemble_cors_origins(cls, v: Union[str, List[str]]) -> List[str]:
+    def assemble_cors_origins(cls, v: Any) -> List[str]:
         """Parse comma-separated strings or preserve list format."""
+        defaults = [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
         if isinstance(v, str):
-            if v.startswith("[") and v.endswith("]"):
+            v_clean = v.strip()
+            if not v_clean:
+                return defaults
+            if v_clean.startswith("[") and v_clean.endswith("]"):
                 import json
                 try:
-                    return json.loads(v)
+                    res = json.loads(v_clean)
+                    if isinstance(res, list) and res:
+                        return res
                 except Exception:
                     pass
-            return [origin.strip() for origin in v.split(",") if origin.strip()]
-        elif isinstance(v, list):
+            origins = [origin.strip() for origin in v_clean.split(",") if origin.strip()]
+            return origins if origins else defaults
+        elif isinstance(v, list) and v:
             return v
-        return []
+        return defaults
 
     @property
     def is_production(self) -> bool:
