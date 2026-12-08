@@ -37,7 +37,14 @@ from app.integrations.image_type_classifier import (
     ClassificationResult,
     get_default_classifier,
 )
-from app.schemas.response import AnalysisResponse, ImageClassificationMetadata
+from app.schemas.common import AnalysisSource
+from app.schemas.response import (
+    AnalysisImageInfo,
+    AnalysisResponse,
+    ImageClassificationMetadata,
+    ImagePairMetadata,
+)
+from app.services.evidence_service import build_evidence, find_alternatives
 from app.services.gemini_service import GeminiService, gemini_service
 from app.services.image_service import ProcessedImage, image_service
 from app.services.normalization_service import normalization_service
@@ -225,6 +232,240 @@ class AnalysisService:
         pipeline_response.metadata.gemini_model = gem_svc.adapter.model_name
         pipeline_response.metadata.explanation_status = explanation.status
 
+        return pipeline_response
+
+    # ------------------------------------------------------------------
+    # Combined garment + care-label entry point
+    # ------------------------------------------------------------------
+
+    async def analyze_combined(
+        self,
+        garment_file: UploadFile,
+        label_file: Optional[UploadFile] = None,
+        *,
+        shopping: bool = True,
+        second_hand_available: bool = False,
+        condition: str = "new",
+        ocr_adapter_instance: Optional[Any] = None,
+        vision_adapter_instance: Optional[Any] = None,
+        knowledge_adapter_instance: Optional[Any] = None,
+        scoring_adapter_instance: Optional[Any] = None,
+        gemini_service_instance: Optional[Any] = None,
+        classifier_instance: Optional[BaseImageTypeClassifier] = None,
+    ) -> AnalysisResponse:
+        """Analyse a garment photograph together with its care-label photograph.
+
+        The caller explicitly declares which image is which, so the heuristic
+        image-type classifier is used only as an advisory signal (never as a
+        gate). Both images are validated independently, processed by their own
+        module, and combined by the evidence-fusion pipeline.
+        """
+        if garment_file is None:
+            raise ImageValidationError(
+                "Missing required garment_image file.", status_code=400
+            )
+
+        proc_garment: Optional[ProcessedImage] = None
+        proc_label: Optional[ProcessedImage] = None
+        advisory_warnings = []
+
+        try:
+            garment_bytes = await garment_file.read(settings.MAX_UPLOAD_SIZE_BYTES + 1)
+            proc_garment = await asyncio.to_thread(
+                image_service.process_image,
+                data=garment_bytes,
+                filename=garment_file.filename,
+                content_type=garment_file.content_type,
+            )
+
+            if label_file is not None:
+                label_bytes = await label_file.read(settings.MAX_UPLOAD_SIZE_BYTES + 1)
+                proc_label = await asyncio.to_thread(
+                    image_service.process_image,
+                    data=label_bytes,
+                    filename=label_file.filename,
+                    content_type=label_file.content_type,
+                )
+
+            classifier = classifier_instance or self._classifier
+            garment_class: Optional[ClassificationResult] = None
+            label_class: Optional[ClassificationResult] = None
+            try:
+                garment_class = await asyncio.to_thread(
+                    classifier.classify, proc_garment
+                )
+                if proc_label is not None:
+                    label_class = await asyncio.to_thread(classifier.classify, proc_label)
+            except Exception as e:  # advisory only
+                logger.warning("Advisory image classification failed: %s", e)
+
+            if (
+                garment_class is not None
+                and garment_class.image_type == IMAGE_TYPE_LABEL
+                and garment_class.is_above_threshold
+            ):
+                advisory_warnings.append(
+                    "The garment photograph looks like a care-label close-up. Visual "
+                    "fabric identification may be inaccurate; the label composition is "
+                    "still used as the authoritative source."
+                )
+            if (
+                label_class is not None
+                and label_class.image_type == IMAGE_TYPE_GARMENT
+                and label_class.is_above_threshold
+            ):
+                advisory_warnings.append(
+                    "The label photograph does not look like a printed care label. "
+                    "Text extraction may fail; check that the composition text is sharp "
+                    "and legible."
+                )
+            if proc_label is None:
+                advisory_warnings.append(
+                    "No care-label photograph was supplied. Material composition is "
+                    "based on visual identification only, so exact fiber percentages "
+                    "are unknown."
+                )
+
+            logger.info(
+                "Combined analysis: garment='%s' (%s), label='%s' (%s)",
+                proc_garment.metadata.filename,
+                garment_class.image_type if garment_class else "n/a",
+                proc_label.metadata.filename if proc_label else "none",
+                label_class.image_type if label_class else "n/a",
+            )
+
+            pipeline_response: AnalysisResponse = (
+                await normalization_service.execute_pipeline(
+                    garment_image_bytes=proc_garment.raw_bytes,
+                    garment_filename=proc_garment.metadata.filename,
+                    label_image_bytes=(
+                        proc_label.raw_bytes if proc_label is not None else None
+                    ),
+                    label_filename=(
+                        proc_label.metadata.filename if proc_label else "label.jpg"
+                    ),
+                    shopping=shopping,
+                    second_hand_available=second_hand_available,
+                    condition=condition,
+                    ocr_adapter_instance=ocr_adapter_instance,
+                    vision_adapter_instance=vision_adapter_instance,
+                    knowledge_adapter_instance=knowledge_adapter_instance,
+                    scoring_adapter_instance=scoring_adapter_instance,
+                )
+            )
+
+            response_images = ImagePairMetadata(
+                garment=self._image_info("GARMENT", proc_garment, garment_class),
+                label=(
+                    self._image_info("LABEL", proc_label, label_class)
+                    if proc_label is not None
+                    else None
+                ),
+                garment_supplied=True,
+                label_supplied=proc_label is not None,
+            )
+            pipeline_response.images = response_images
+            pipeline_response.warnings = list(
+                dict.fromkeys(pipeline_response.warnings + advisory_warnings)
+            )
+
+            if proc_label is None:
+                pipeline_response.limitations.append(
+                    "Without a care-label photograph, blend percentages cannot be "
+                    "verified; visual identification only suggests a dominant fiber."
+                )
+
+            # Keep the legacy single-image metadata field meaningful for clients.
+            analysis_source = (
+                "OCR+VISION"
+                if proc_label is not None and pipeline_response.product.visual_prediction
+                else ("OCR" if proc_label is not None else "VISION")
+            )
+            if label_class is not None:
+                pipeline_response.image_classification = ImageClassificationMetadata(
+                    image_type=IMAGE_TYPE_LABEL,
+                    classification_confidence=label_class.confidence,
+                    classifier_name=label_class.classifier_name,
+                    analysis_source=analysis_source,
+                    classification_reasoning=label_class.reasoning,
+                )
+            elif garment_class is not None:
+                pipeline_response.image_classification = ImageClassificationMetadata(
+                    image_type=garment_class.image_type,
+                    classification_confidence=garment_class.confidence,
+                    classifier_name=garment_class.classifier_name,
+                    analysis_source=analysis_source,
+                    classification_reasoning=garment_class.reasoning,
+                )
+
+        finally:
+            for proc in (proc_garment, proc_label):
+                if proc is not None:
+                    try:
+                        proc.cleanup()
+                    except Exception as e:  # pragma: no cover - defensive
+                        logger.debug("Image cleanup error: %s", e)
+
+        return await self._attach_explanation(
+            pipeline_response, gemini_service_instance
+        )
+
+    @staticmethod
+    def _image_info(
+        role: str,
+        proc: ProcessedImage,
+        classification: Optional[ClassificationResult],
+    ) -> AnalysisImageInfo:
+        """Build response metadata for one submitted image."""
+        return AnalysisImageInfo(
+            role=role,
+            filename=proc.metadata.filename,
+            format=proc.metadata.format,
+            width=proc.metadata.width,
+            height=proc.metadata.height,
+            size_bytes=proc.metadata.size_bytes,
+            image_type=(classification.image_type if classification else None),
+            image_type_confidence=(classification.confidence if classification else None),
+        )
+
+    async def _attach_explanation(
+        self,
+        pipeline_response: AnalysisResponse,
+        gemini_service_instance: Optional[Any] = None,
+    ) -> AnalysisResponse:
+        """Attach the Gemini explanation, falling back to the deterministic text."""
+        gem_svc = gemini_service_instance or self._gemini_svc
+        try:
+            explanation = await gem_svc.explain_analysis(
+                product=pipeline_response.product,
+                environmental_data=pipeline_response.environmental_data,
+                impact_assessment=pipeline_response.impact_assessment,
+                confidence=pipeline_response.confidence,
+                warnings=pipeline_response.warnings,
+                limitations=pipeline_response.limitations,
+            )
+        except Exception as e:
+            logger.warning("Gemini explanation layer failed: %s", e)
+            explanation = gem_svc.generate_fallback_explanation(
+                analysis_data={
+                    "product": pipeline_response.product.model_dump(mode="json"),
+                    "environmental_data": {
+                        k: v.model_dump(mode="json")
+                        for k, v in pipeline_response.environmental_data.items()
+                    },
+                    "impact_assessment": pipeline_response.impact_assessment.model_dump(
+                        mode="json"
+                    ),
+                    "warnings": pipeline_response.warnings,
+                    "limitations": pipeline_response.limitations,
+                },
+                reason=f"Explanation layer error: {str(e)}",
+                status="UNAVAILABLE",
+            )
+
+        pipeline_response.ai_explanation = explanation
+        pipeline_response.metadata.gemini_model = gem_svc.adapter.model_name
+        pipeline_response.metadata.explanation_status = explanation.status
         return pipeline_response
 
     # ------------------------------------------------------------------

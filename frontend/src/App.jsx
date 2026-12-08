@@ -16,14 +16,13 @@ import Features from "./components/Features.jsx";
 import HowItWorks from "./components/HowItWorks.jsx";
 import ImageUpload from "./components/ImageUpload.jsx";
 import CameraModal from "./components/CameraModal.jsx";
-import ClothingLabelPreview from "./components/ClothingLabelPreview.jsx";
-import EnvironmentalImpact from "./components/EnvironmentalImpact.jsx";
-import Recommendations from "./components/Recommendations.jsx";
+import AnalysisProgress from "./components/AnalysisProgress.jsx";
+import AnalysisResults from "./components/AnalysisResults.jsx";
 import FabricGuide from "./components/FabricGuide.jsx";
 import Footer from "./components/Footer.jsx";
 
 // API Service
-import { analyzeClothingImage, checkBackendHealth } from "./services/api.js";
+import { analyzeGarmentAndLabel, checkBackendHealth } from "./services/api.js";
 
 // Icons for status messages
 import { History } from "lucide-react";
@@ -37,10 +36,11 @@ export default function App() {
   // Options: 'home' | 'analyze' | 'how-it-works' | 'fabric-guide'
   const [activeTab, setActiveTab] = useState("home");
 
-  // 2. Image management state
-  const [selectedImage, setSelectedImage] = useState(null); // File object
-  const [imagePreviewUrl, setImagePreviewUrl] = useState(""); // URL string for <img>
-  const [isCameraOpen, setIsCameraOpen] = useState(false); // Camera modal visibility
+  // 2. Image management state — garment photo and care-label photo
+  const EMPTY_SLOT = { file: null, previewUrl: "" };
+  const [garmentImage, setGarmentImage] = useState(EMPTY_SLOT);
+  const [labelImage, setLabelImage] = useState(EMPTY_SLOT);
+  const [cameraSlot, setCameraSlot] = useState(null); // null | 'garment' | 'label'
 
   // 3. Analysis state
   const [analysisResult, setAnalysisResult] = useState(null); // Result object
@@ -82,46 +82,62 @@ export default function App() {
   // HANDLERS: Image selection and removal
   // --------------------------------------------------------------------------
 
-  // Called when user selects or drops a valid image file
-  const handleImageSelected = (file, previewUrl) => {
-    if (imagePreviewUrl && imagePreviewUrl.startsWith("blob:") && imagePreviewUrl !== previewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
-    setSelectedImage(file);
-    setImagePreviewUrl(previewUrl);
+  const slotSetter = (slot) => (slot === "garment" ? setGarmentImage : setLabelImage);
+
+  // Called when the user selects, drops or captures an image for either slot
+  const handleImageSelected = (slot, file, previewUrl) => {
+    const setter = slotSetter(slot);
+    setter((previous) => {
+      if (
+        previous.previewUrl &&
+        previous.previewUrl.startsWith("blob:") &&
+        previous.previewUrl !== previewUrl
+      ) {
+        URL.revokeObjectURL(previous.previewUrl);
+      }
+      return { file, previewUrl };
+    });
     setApiError("");
-    // Clear previous results when a new image is loaded
     setAnalysisResult(null);
   };
 
-  // Called when user clicks "Remove / Trash" or "Choose Different Image"
-  const handleImageRemoved = () => {
-    if (imagePreviewUrl && imagePreviewUrl.startsWith("blob:")) {
-      URL.revokeObjectURL(imagePreviewUrl); // Clean up memory
-    }
-    setSelectedImage(null);
-    setImagePreviewUrl("");
+  // Called when the user removes either image
+  const handleImageRemoved = (slot) => {
+    const setter = slotSetter(slot);
+    setter((previous) => {
+      if (previous.previewUrl && previous.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(previous.previewUrl);
+      }
+      return EMPTY_SLOT;
+    });
     setAnalysisResult(null);
     setApiError("");
   };
 
-  // Called when user takes a photo with the live camera modal
+  // Called when the camera modal hands back a captured photo
   const handlePhotoCaptured = (capturedFile, previewUrl) => {
-    if (imagePreviewUrl && imagePreviewUrl.startsWith("blob:") && imagePreviewUrl !== previewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
-    setSelectedImage(capturedFile);
-    setImagePreviewUrl(previewUrl);
-    setApiError("");
-    setAnalysisResult(null);
+    const slot = cameraSlot || "garment";
+    handleImageSelected(slot, capturedFile, previewUrl);
+    setCameraSlot(null);
   };
 
   // --------------------------------------------------------------------------
-  // HANDLER: Run analysis through the live backend
+  // HANDLER: Run the combined analysis through the live backend
   // --------------------------------------------------------------------------
-  const handleTriggerAnalysis = async () => {
-    if (!selectedImage && !imagePreviewUrl) {
-      setApiError("Please select or capture a clothing image first.");
+  const handleTriggerAnalysis = async (partial = false) => {
+    if (isLoading) return; // never allow duplicate submissions
+
+    const garment = garmentImage.file;
+    const label = partial ? null : labelImage.file;
+
+    if (!garment) {
+      setApiError("Add a garment photograph before analysing.");
+      return;
+    }
+    if (!partial && !label) {
+      setApiError(
+        "Add a care-label photograph for the full analysis, or choose the garment-only partial analysis."
+      );
       return;
     }
 
@@ -129,11 +145,15 @@ export default function App() {
     setApiError("");
 
     try {
-      // Call our API service function (demonstrating Fetch API POST request)
-      const result = await analyzeClothingImage(selectedImage);
-      setAnalysisResult(result);
+      const result = await analyzeGarmentAndLabel(garment, label);
+      const withPreviews = {
+        ...result,
+        garmentPreviewUrl: garmentImage.previewUrl,
+        labelPreviewUrl: labelImage.previewUrl,
+      };
+      setAnalysisResult(withPreviews);
       setBackendStatus("connected");
-      setHistoryList((prev) => [result, ...prev.slice(0, 3)]);
+      setHistoryList((prev) => [withPreviews, ...prev.slice(0, 3)]);
     } catch (err) {
       console.error("Analysis execution error:", err);
       if (err.message?.startsWith("Cannot reach the GreenWardrobe backend")) {
@@ -241,42 +261,33 @@ export default function App() {
               <StatsCards />
             </div>
 
-            {/* Section 1: Image Upload & Camera Capture Interface */}
+            {/* Section 1: Dual image upload (garment + care label) */}
             <ImageUpload
-              selectedImage={selectedImage}
-              imagePreviewUrl={imagePreviewUrl}
+              garment={garmentImage}
+              label={labelImage}
               onImageSelected={handleImageSelected}
               onImageRemoved={handleImageRemoved}
               onTriggerAnalysis={handleTriggerAnalysis}
-              onOpenLiveCamera={() => setIsCameraOpen(true)}
+              onOpenLiveCamera={(slot) => setCameraSlot(slot)}
               isLoading={isLoading}
               apiError={apiError}
             />
 
-            {/* Section 2: Results Section (Rendered when analysis is available) */}
+            {/* Section 2: Pipeline progress (never claims a stage it has not confirmed) */}
+            <AnalysisProgress result={analysisResult} isLoading={isLoading} />
+
+            {/* Section 3: Combined results */}
             {analysisResult && (
-              <div className="space-y-8 animate-in fade-in duration-300">
-                
-
-                {/* Clothing Label Preview (Garment Info + Fabric Composition) */}
-                <ClothingLabelPreview
-                  garmentData={analysisResult}
-                  imagePreviewUrl={imagePreviewUrl}
+              <div className="animate-in fade-in duration-300">
+                <AnalysisResults
+                  result={analysisResult}
+                  garmentPreviewUrl={
+                    analysisResult.garmentPreviewUrl || garmentImage.previewUrl
+                  }
+                  labelPreviewUrl={
+                    analysisResult.labelPreviewUrl || labelImage.previewUrl
+                  }
                 />
-
-                {/* Environmental Impact Dashboard (Score, Water, Carbon, Energy) */}
-                <EnvironmentalImpact
-                  impactData={analysisResult.environmentalImpact}
-                  environmentalProfiles={analysisResult.environmentalProfiles}
-                  aiExplanation={analysisResult.aiExplanation}
-                />
-
-                {/* 5 Circular Recommendations Interface */}
-                <Recommendations
-                  recommendedAction={analysisResult.recommendation}
-                  recommendationReason={analysisResult.recommendationReason}
-                />
-
               </div>
             )}
 
@@ -297,7 +308,6 @@ export default function App() {
                       key={idx}
                       onClick={() => {
                         setAnalysisResult(item);
-                        setImagePreviewUrl(item.imageUrl || imagePreviewUrl);
                       }}
                       className="p-3 rounded-xl border border-gray-200 hover:border-emerald-500 hover:bg-emerald-50/30 cursor-pointer transition-all text-xs space-y-1"
                     >
@@ -336,11 +346,11 @@ export default function App() {
 
       </main>
 
-      {/* 2. Interactive Camera Modal (rendered when user clicks 'Use Device Camera') */}
-      {isCameraOpen && (
+      {/* 2. Interactive Camera Modal (garment or label capture) */}
+      {cameraSlot && (
         <CameraModal
-          isOpen={isCameraOpen}
-          onClose={() => setIsCameraOpen(false)}
+          isOpen={Boolean(cameraSlot)}
+          onClose={() => setCameraSlot(null)}
           onPhotoCaptured={handlePhotoCaptured}
         />
       )}

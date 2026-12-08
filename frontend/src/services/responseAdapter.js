@@ -50,6 +50,12 @@ export function adaptBackendResponse(response) {
     compositionConfidence: product.composition?.confidence ?? null,
     visualPrediction: product.visual_prediction || null,
     environmentalProfiles: perKg,
+    images: response?.images || null,
+    evidence: response?.evidence || [],
+    alternatives: response?.alternatives || [],
+    dataCoverage: response?.data_coverage ?? null,
+    reconciliationStatus: product.reconciliation_status || null,
+    ocrRawText: product.extracted_label_text || null,
     environmentalImpact: {
       score: scoringUnavailable ? null : (impact.overall_impact_score ?? null),
       breakdown: impact.breakdown || null,
@@ -60,7 +66,13 @@ export function adaptBackendResponse(response) {
     recommendationReason: scoringUnavailable ? null : (impact.key_indicators?.recommendation_reason || null),
     aiExplanation: ai,
     imageClassification: classification,
-    analysisSource: classification.analysis_source || "Not provided",
+    analysisSource:
+      classification.analysis_source ||
+      (product.composition_source === "ocr_label"
+        ? "OCR"
+        : product.composition_source === "computer_vision"
+          ? "VISION"
+          : String(product.composition_source || "Not provided")),
     warnings: [...(response?.warnings || []), ...(response?.limitations || [])],
     isDemoData: false,
     dataSourceLabel: "Live backend analysis",

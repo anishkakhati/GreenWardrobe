@@ -65,6 +65,23 @@ class ScoringAdapter(BaseScoringAdapter):
             "categories": ["water", "carbon", "energy", "chemicals", "microfibres", "waste"],
         }
 
+    def score_raw(self, composition: Dict[str, float]) -> Optional[Dict[str, Any]]:
+        """Score an arbitrary blend with the same engine, without side effects.
+
+        Returns None when the blend cannot be scored (unknown material or
+        insufficient data coverage) instead of raising.
+        """
+        if not self.is_available or not composition:
+            return None
+        try:
+            return self._scorer.score(dict(composition))
+        except ValueError as e:
+            logger.info("Alternative scoring rejected: %s", e)
+            return None
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning("Alternative scoring failed: %s", e)
+            return None
+
     def calculate_impact(
         self,
         composition: Dict[str, float],
@@ -182,6 +199,11 @@ class ScoringAdapter(BaseScoringAdapter):
                 breakdown=breakdown,
                 key_indicators=key_indicators,
                 calculation_basis="rule_based_lca_weighted_average",
+                data_coverage=(
+                    float(score_data["data_coverage"])
+                    if score_data.get("data_coverage") is not None
+                    else None
+                ),
             )
 
         except Exception as e:

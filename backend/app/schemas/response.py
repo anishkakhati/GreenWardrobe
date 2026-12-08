@@ -277,6 +277,12 @@ class ScoringResult(BaseModel):
         default="rule_based",
         description="Method used for calculation",
     )
+    data_coverage: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Share of scoring dimensions supported by knowledge-base data",
+    )
 
 
 # ==============================================================================
@@ -349,6 +355,87 @@ class ProductAnalysis(BaseModel):
     composition_source: AnalysisSource = Field(
         default=AnalysisSource.UNKNOWN,
         description="Primary source of composition determination",
+    )
+    extracted_label_text: Optional[str] = Field(
+        default=None,
+        description="Raw text detected on the care/composition label by OCR",
+    )
+    reconciliation_status: Optional[str] = Field(
+        default=None,
+        description="Evidence-fusion outcome (AGREED, OCR_ONLY, DISCREPANCY_FLAGGED, ...)",
+    )
+
+
+class MaterialEvidenceItem(BaseModel):
+    """Evidence attribution for a single material in the final composition."""
+
+    material: str = Field(description="Canonical material key")
+    percentage: float = Field(ge=0.0, le=100.0, description="Percentage in the composition")
+    evidence_source: str = Field(
+        description="care_label_ocr | computer_vision | estimated",
+    )
+    ocr_supported: bool = Field(
+        default=False, description="True when the care label states this fiber"
+    )
+    vision_supported: bool = Field(
+        default=False, description="True when visual prediction agrees with this fiber"
+    )
+    note: Optional[str] = Field(default=None)
+
+
+class AnalysisImageInfo(BaseModel):
+    """Validated metadata for one submitted image."""
+
+    role: str = Field(description="GARMENT or LABEL")
+    filename: str
+    format: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    size_bytes: int = Field(gt=0)
+    image_type: Optional[str] = Field(
+        default=None, description="Advisory image-type classifier verdict"
+    )
+    image_type_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+class ImagePairMetadata(BaseModel):
+    """Description of the garment/label image pair used for an analysis."""
+
+    garment: Optional[AnalysisImageInfo] = None
+    label: Optional[AnalysisImageInfo] = None
+    garment_supplied: bool = False
+    label_supplied: bool = False
+
+
+class MaterialAlternative(BaseModel):
+    """An alternative fiber evaluated with the same scoring methodology."""
+
+    material: str = Field(description="Canonical alternative material key")
+    display_name: str = Field(description="Human-readable alternative name")
+    replaces: str = Field(description="The detected material this alternative could replace")
+    reason: Optional[str] = Field(default=None)
+    improved_dimensions: List[str] = Field(
+        default_factory=list,
+        description="Impact dimensions that improve with this swap",
+    )
+    tradeoffs: List[str] = Field(
+        default_factory=list,
+        description="Known drawbacks or evidence limitations",
+    )
+    reference_score: Optional[float] = Field(
+        default=None, ge=0.0, le=100.0,
+        description="Recalculated overall score with this substitution",
+    )
+    baseline_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    score_delta: Optional[float] = Field(
+        default=None,
+        description="baseline_score - reference_score; positive means lower impact",
+    )
+    data_coverage: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    source_reference: Optional[str] = Field(default=None)
+    is_comparable: bool = Field(
+        default=False,
+        description="False when the alternative could not be scored with the same engine",
     )
 
 
@@ -442,6 +529,22 @@ class AnalysisResponse(BaseModel):
     confidence: Dict[str, Optional[float]] = Field(
         default_factory=dict,
         description="Confidence scores from perception modules (ocr, vision)",
+    )
+    images: Optional[ImagePairMetadata] = Field(
+        default=None,
+        description="Metadata for the garment and care-label images",
+    )
+    evidence: List[MaterialEvidenceItem] = Field(
+        default_factory=list,
+        description="Per-material evidence attribution",
+    )
+    data_coverage: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Share of scoring dimensions backed by knowledge-base data",
+    )
+    alternatives: List[MaterialAlternative] = Field(
+        default_factory=list,
+        description="Better-supported alternative fibers scored with the same engine",
     )
     limitations: List[str] = Field(
         default_factory=list,

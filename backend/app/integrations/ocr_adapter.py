@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import numpy as np
@@ -32,12 +33,15 @@ class OCRAdapter(BaseOCRAdapter):
         ocr_reader: Optional[Any] = None,
         custom_parser: Optional[Callable[[str], Dict[str, List[float]]]] = None,
         custom_extractor: Optional[Callable[[ProcessedImage], OCRResult]] = None,
+        init_timeout_seconds: float = 25.0,
     ):
         self._reader = ocr_reader
         self._parser = custom_parser or parse_composition
         self._custom_extractor = custom_extractor
         self._easyocr_available = False
         self._initialized = False
+        self._init_timeout_seconds = init_timeout_seconds
+        self._init_lock = threading.Lock()
 
     def _check_local_model_weights(self) -> bool:
         """Check whether required EasyOCR craft and recognition weights exist locally."""
@@ -47,47 +51,99 @@ class OCRAdapter(BaseOCRAdapter):
         return craft_path.is_file() and rec_path.is_file()
 
     def _init_reader_worker(self):
-        """Worker function running EasyOCR Reader initialization."""
+        """Worker function running EasyOCR Reader initialization.
+
+        Downloads are disabled: weights must already be present locally so an
+        ordinary user request never triggers a large model download.
+        """
         import easyocr
-        return easyocr.Reader(["en"], gpu=False, download_enabled=True)
+        return easyocr.Reader(["en"], gpu=False, download_enabled=False)
 
     def _ensure_reader(self) -> None:
-        """Lazy-load the EasyOCR reader with strict 5-second initialization timeout."""
-        if self._initialized:
-            return
+        """Lazy-load the EasyOCR reader exactly once, with a bounded wait.
 
-        if self._reader is not None:
-            self._easyocr_available = True
+        A daemon thread is used (not a ThreadPoolExecutor) because executor
+        shutdown waits for the worker, which would defeat the timeout and hang
+        the request. If the wait expires the reader is marked unavailable for
+        this process; the background thread cannot block interpreter exit.
+        """
+        with self._init_lock:
+            if self._initialized:
+                return
             self._initialized = True
-            return
 
-        try:
-            import easyocr
-            import concurrent.futures
-
-            has_weights = self._check_local_model_weights()
-            if not has_weights:
-                logger.warning(
-                    "EasyOCR model weights (craft_mlt_25k.pth / english_g2.pth) not found in ~/.EasyOCR/model/. "
-                    "Downloading on first initialization..."
-                )
-
-            logger.info("Initializing EasyOCR reader for English care labels (CPU/auto, max 5s timeout)...")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(self._init_reader_worker)
-                self._reader = future.result(timeout=5.0)
+            if self._reader is not None:
                 self._easyocr_available = True
-        except ImportError:
-            logger.warning("EasyOCR package is not installed. OCR will run in parser-only mode.")
+                return
+
+            try:
+                import easyocr  # noqa: F401
+            except ImportError:
+                logger.warning(
+                    "EasyOCR package is not installed. OCR will run in parser-only mode."
+                )
+                self._easyocr_available = False
+                return
+
+            if not self._check_local_model_weights():
+                logger.warning(
+                    "EasyOCR weights (craft_mlt_25k.pth / english_g2.pth) are not present in "
+                    "~/.EasyOCR/model/. Downloads are disabled during requests; OCR will report "
+                    "itself unavailable instead of inventing text."
+                )
+                self._easyocr_available = False
+                return
+
+            init_timeout = float(
+                os.getenv(
+                    "OCR_INIT_TIMEOUT_SECONDS",
+                    os.getenv(
+                        "EASYOCR_INIT_TIMEOUT_SECONDS", self._init_timeout_seconds
+                    ),
+                )
+            )
+            logger.info(
+                "Initializing EasyOCR reader for English care labels (%.0fs max wait)...",
+                init_timeout,
+            )
+
+            outcome: Dict[str, Any] = {}
+
+            def _init() -> None:
+                try:
+                    reader = self._init_reader_worker()
+                    outcome["reader"] = reader
+                    # Adopt a late success: if the caller already gave up waiting,
+                    # a later request can still use this reader instead of the
+                    # process being stuck in "unavailable" forever.
+                    self._reader = reader
+                    self._easyocr_available = True
+                except Exception as exc:  # pragma: no cover - environment dependent
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=_init, name="easyocr-init", daemon=True)
+            worker.start()
+            worker.join(timeout=init_timeout)
+
+            if worker.is_alive():
+                logger.warning(
+                    "EasyOCR initialization did not finish within %.0fs; OCR is unavailable "
+                    "for this process. The background thread will not block shutdown.",
+                    init_timeout,
+                )
+                self._easyocr_available = False
+                return
+
+            if outcome.get("reader") is not None:
+                self._reader = outcome["reader"]
+                self._easyocr_available = True
+                logger.info("EasyOCR reader initialized.")
+                return
+
+            logger.warning(
+                "EasyOCR model initialization failed: %s", outcome.get("error")
+            )
             self._easyocr_available = False
-        except concurrent.futures.TimeoutError:
-            logger.warning("EasyOCR model initialization timed out (exceeded 5.0s limit). Falling back to parser-only mode.")
-            self._easyocr_available = False
-        except Exception as e:
-            logger.warning("EasyOCR model initialization failed: %s", str(e))
-            self._easyocr_available = False
-        finally:
-            self._initialized = True
 
     @property
     def adapter_name(self) -> str:

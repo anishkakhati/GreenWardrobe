@@ -294,8 +294,18 @@ def test_vision_status_does_not_initialize_or_load_model(tmp_path):
     assert status["status_code"] == "ASSET_AVAILABLE_NOT_LOADED"
 
 
-def test_vision_adapter_missing_checkpoint_safety(make_image_bytes):
-    """Verify VisionAdapter does not crash when weights are absent."""
+def test_vision_adapter_missing_checkpoint_safety(make_image_bytes, monkeypatch):
+    """Verify VisionAdapter does not crash when weights are absent.
+
+    The production 33-class checkpoint and the 8-class demo checkpoint are both
+    simulated as missing so the "no weights at all" degradation path is exercised.
+    """
+    import types
+
+    monkeypatch.setattr(
+        "app.integrations.demo_vision_adapter.demo_vision_adapter",
+        types.SimpleNamespace(is_available=False),
+    )
     missing_adapter = VisionAdapter(checkpoint_path=Path("nonexistent/res18_ckpt.pth"))
     data = make_image_bytes(fmt="JPEG")
     processed = ImageService.process_image(data, "garment.jpg")
@@ -306,6 +316,23 @@ def test_vision_adapter_missing_checkpoint_safety(make_image_bytes):
     assert prediction.confidence is None
     assert len(prediction.warnings) > 0
     assert "checkpoint not found" in prediction.warnings[0].lower()
+
+
+def test_vision_adapter_falls_back_to_demo_model(make_image_bytes):
+    """Verify missing TextileNet weights fall back to the 8-class demo model."""
+    from app.integrations.demo_vision_adapter import demo_vision_adapter
+
+    if not demo_vision_adapter.is_available:
+        pytest.skip("demo_initialized.pth not available in this environment.")
+
+    fallback_adapter = VisionAdapter(checkpoint_path=Path("nonexistent/res18_ckpt.pth"))
+    processed = ImageService.process_image(make_image_bytes(fmt="JPEG"), "garment.jpg")
+
+    import asyncio
+    prediction = asyncio.run(fallback_adapter.predict_material(processed))
+    assert prediction.predicted_material is not None
+    assert prediction.confidence is not None and 0.0 <= prediction.confidence <= 1.0
+    assert any("demo" in w.lower() for w in prediction.warnings)
 
 
 def test_vision_missing_checkpoint_status_is_transparent(make_image_bytes):
@@ -747,9 +774,15 @@ def test_pipeline_scenario1_real_ocr_vision_kb_scoring(make_image_bytes):
     assert response.impact_assessment.recommendation in ["Buy", "Think Twice", "Repair", "Reuse", "Second-hand"]
 
 
-def test_pipeline_scenario2_ocr_success_vision_failure(make_image_bytes):
-    """Scenario 2: OCR succeeds, Vision fails (simulated missing checkpoint)."""
+def test_pipeline_scenario2_ocr_success_vision_failure(make_image_bytes, monkeypatch):
+    """Scenario 2: OCR succeeds, Vision fails (all checkpoints simulated missing)."""
     import asyncio
+    import types
+
+    monkeypatch.setattr(
+        "app.integrations.demo_vision_adapter.demo_vision_adapter",
+        types.SimpleNamespace(is_available=False),
+    )
     fixture_path = Path(__file__).resolve().parent.parent / "fixtures" / "labels" / "label_0003.jpg"
     if not fixture_path.exists():
         pytest.skip("Fixture label_0003.jpg not found.")

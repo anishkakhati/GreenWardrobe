@@ -67,6 +67,49 @@ async def upload_garment(
 # ---------------------------------------------------------------------------
 
 @router.post(
+    "/analyze/combined",
+    response_model=AnalysisResponse,
+    responses={
+        400: {"model": APIErrorResponse, "description": "Empty upload or malformed/corrupt image."},
+        413: {"model": APIErrorResponse, "description": "An image exceeds the configured size limit."},
+        415: {"model": APIErrorResponse, "description": "Unsupported image format or media type."},
+        422: {"model": APIErrorResponse, "description": "Missing/invalid request fields or invalid image."},
+        500: {"model": APIErrorResponse, "description": "Unexpected internal server error."},
+    },
+    summary="Analyse a garment photograph together with its care label",
+    description=(
+        "Accepts BOTH a garment photograph (garment_image, required) and its "
+        "inner care/composition label photograph (label_image, optional) in one "
+        "multipart/form-data request. The garment image is analysed by the "
+        "Computer Vision material classifier; the label image is read by OCR; the "
+        "two evidence sources are reconciled into a single composition, an "
+        "environmental score, a recommendation and eco-friendly alternatives."
+    ),
+)
+async def analyze_combined(
+    garment_image: UploadFile = File(
+        ...,
+        description="Photograph of the garment or fabric surface (JPEG, PNG, WEBP; max 10 MB).",
+    ),
+    label_image: UploadFile | None = File(
+        default=None,
+        description="Photograph of the inner care/composition label (JPEG, PNG, WEBP; max 10 MB).",
+    ),
+    shopping: bool = Form(default=True),
+    second_hand_available: bool = Form(default=False),
+    condition: str = Form(default="new"),
+) -> AnalysisResponse:
+    """Run the combined garment + label evidence-fusion analysis."""
+    return await analysis_service.analyze_combined(
+        garment_file=garment_image,
+        label_file=label_image,
+        shopping=shopping,
+        second_hand_available=second_hand_available,
+        condition=condition,
+    )
+
+
+@router.post(
     "/analyze",
     response_model=AnalysisResponse,
     responses={

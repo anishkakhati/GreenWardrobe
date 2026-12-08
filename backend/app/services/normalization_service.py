@@ -6,6 +6,8 @@ an explicit 5-scenario reconciliation strategy between label OCR and surface
 computer vision predictions without silently mutating uncertain findings.
 """
 
+import asyncio
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -261,6 +263,8 @@ class NormalizationService:
             composition=composition,
             visual_prediction=vision_result,
             composition_source=source,
+            extracted_label_text=(ocr_result.raw_text if ocr_result is not None else None),
+            reconciliation_status=status,
         )
 
         return product, warnings
@@ -308,12 +312,26 @@ class NormalizationService:
         ocr_res: Optional[OCRResult] = None
         vis_res: Optional[VisionPrediction] = None
 
+        ocr_timeout = float(os.getenv("OCR_TIMEOUT_SECONDS", "45"))
+        vision_timeout = float(os.getenv("VISION_TIMEOUT_SECONDS", "30"))
+
         # 1. Process Label Image & Run OCR
         if label_image_bytes is not None:
             proc_label = None
             try:
                 proc_label = ImageService.process_image(label_image_bytes, filename=label_filename)
-                ocr_res = await ocr.extract_composition(proc_label)
+                ocr_res = await asyncio.wait_for(
+                    ocr.extract_composition(proc_label), timeout=ocr_timeout
+                )
+            except asyncio.TimeoutError:
+                logger.warning("OCR timed out after %ss.", ocr_timeout)
+                ocr_res = OCRResult(
+                    unreadable=True,
+                    warnings=[
+                        f"Label OCR did not finish within {ocr_timeout:.0f}s; composition "
+                        "could not be read from the label."
+                    ],
+                )
             except Exception as e:
                 logger.warning("OCR processing error in pipeline: %s", str(e))
                 ocr_res = OCRResult(unreadable=True, warnings=[f"OCR extraction failed: {str(e)}"])
@@ -326,7 +344,18 @@ class NormalizationService:
             proc_garment = None
             try:
                 proc_garment = ImageService.process_image(garment_image_bytes, filename=garment_filename)
-                vis_res = await vision.predict_material(proc_garment)
+                vis_res = await asyncio.wait_for(
+                    vision.predict_material(proc_garment), timeout=vision_timeout
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Vision prediction timed out after %ss.", vision_timeout)
+                vis_res = VisionPrediction(
+                    predicted_material=None,
+                    warnings=[
+                        f"Visual material identification did not finish within "
+                        f"{vision_timeout:.0f}s."
+                    ],
+                )
             except Exception as e:
                 logger.warning("Vision processing error in pipeline: %s", str(e))
                 vis_res = VisionPrediction(
@@ -440,6 +469,31 @@ class NormalizationService:
             )
             warnings.append("Garment fabric composition could not be established; impact assessment omitted.")
 
+        # 6b. Evidence attribution and alternative scoring (same engine, same data)
+        from app.services.evidence_service import build_evidence, find_alternatives
+
+        evidence = build_evidence(
+            product.composition,
+            ocr_res,
+            vis_res,
+            product.composition_source,
+        )
+
+        alternatives = []
+        if product.composition and impact_assessment.overall_impact_score is not None:
+            try:
+                alternatives = find_alternatives(
+                    product.composition,
+                    impact_assessment,
+                    scorer,
+                    kb,
+                )
+            except Exception as e:
+                logger.warning("Alternative material evaluation failed: %s", str(e))
+                warnings.append(
+                    "Alternative material comparison could not be completed."
+                )
+
         # 7. Operational Metadata
         elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
         model_versions: Dict[str, str] = {}
@@ -474,6 +528,9 @@ class NormalizationService:
             impact_assessment=impact_assessment,
             ai_explanation=None,
             confidence=confidence_dict,
+            evidence=evidence,
+            data_coverage=impact_assessment.data_coverage,
+            alternatives=alternatives,
             limitations=limitations,
             warnings=deduped_warnings,
             metadata=metadata,
