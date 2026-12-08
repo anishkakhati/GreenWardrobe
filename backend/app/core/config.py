@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_TIMEOUT_SECONDS: int = 12
 
+    # OCR model weights
+    # When false (default) EasyOCR only runs if its weights already exist in
+    # ~/.EasyOCR/model, so a user request never triggers a large download.
+    # Set to true on a fresh host (e.g. a new Render instance) to let the first
+    # initialization fetch craft_mlt_25k.pth and english_g2.pth.
+    OCR_ALLOW_MODEL_DOWNLOAD: bool = False
+
     model_config = SettingsConfigDict(
         env_file=(".env", "backend/.env"),
         env_file_encoding="utf-8",

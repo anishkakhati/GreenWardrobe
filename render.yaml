@@ -1,0 +1,34 @@
+# Render blueprint for the GreenWardrobe FastAPI backend.
+# The service clones the whole repository and runs uvicorn from backend/.
+# PyTorch + EasyOCR need more than the free 512 MB instance; see the
+# deployment guide for the resource reasoning.
+services:
+  - type: web
+    name: greenwardrobe-api
+    runtime: python
+    plan: standard            # 2 GB RAM / 1 CPU — required by torch + EasyOCR
+    region: oregon
+    branch: integration/greenwardrobe-mvp
+    buildCommand: pip install --upgrade pip && pip install -r backend/requirements.txt
+    startCommand: cd backend && python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.9
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
+      # First boot downloads the EasyOCR weights into ~/.EasyOCR/model.
+      - key: OCR_ALLOW_MODEL_DOWNLOAD
+        value: "true"
+      - key: OCR_INIT_TIMEOUT_SECONDS
+        value: "120"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      # Set these two in the Render dashboard (sync: false = not stored in git).
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

@@ -50,14 +50,31 @@ class OCRAdapter(BaseOCRAdapter):
         rec_path = home_dir / "english_g2.pth"
         return craft_path.is_file() and rec_path.is_file()
 
-    def _init_reader_worker(self):
+    def _allow_model_download(self) -> bool:
+        """Whether the first OCR initialization may download model weights."""
+        override = os.getenv("OCR_ALLOW_MODEL_DOWNLOAD")
+        if override is not None:
+            return override.strip().lower() in {"1", "true", "yes", "on"}
+        try:
+            from app.core.config import settings
+
+            return bool(settings.OCR_ALLOW_MODEL_DOWNLOAD)
+        except Exception:  # pragma: no cover - configuration import failure
+            return False
+
+    def _init_reader_worker(self, allow_download: bool = False, model_dir: Optional[Path] = None):
         """Worker function running EasyOCR Reader initialization.
 
-        Downloads are disabled: weights must already be present locally so an
-        ordinary user request never triggers a large model download.
+        Downloads are disabled by default: weights must already be present
+        locally so an ordinary user request never triggers a large model
+        download. Set OCR_ALLOW_MODEL_DOWNLOAD=true on a fresh host to fetch
+        the detection/recognition weights during the first initialization.
         """
         import easyocr
-        return easyocr.Reader(["en"], gpu=False, download_enabled=False)
+        kwargs: Dict[str, Any] = {"gpu": False, "download_enabled": allow_download}
+        if model_dir is not None:
+            kwargs["model_storage_directory"] = str(model_dir)
+        return easyocr.Reader(["en"], **kwargs)
 
     def _ensure_reader(self) -> None:
         """Lazy-load the EasyOCR reader exactly once, with a bounded wait.
@@ -85,7 +102,8 @@ class OCRAdapter(BaseOCRAdapter):
                 self._easyocr_available = False
                 return
 
-            if not self._check_local_model_weights():
+            allow_download = self._allow_model_download()
+            if not self._check_local_model_weights() and not allow_download:
                 logger.warning(
                     "EasyOCR weights (craft_mlt_25k.pth / english_g2.pth) are not present in "
                     "~/.EasyOCR/model/. Downloads are disabled during requests; OCR will report "
@@ -93,6 +111,11 @@ class OCRAdapter(BaseOCRAdapter):
                 )
                 self._easyocr_available = False
                 return
+            if not self._check_local_model_weights():
+                logger.warning(
+                    "EasyOCR weights are missing and OCR_ALLOW_MODEL_DOWNLOAD is enabled; "
+                    "downloading craft_mlt_25k.pth and english_g2.pth on this first initialization."
+                )
 
             init_timeout = float(
                 os.getenv(
@@ -111,7 +134,7 @@ class OCRAdapter(BaseOCRAdapter):
 
             def _init() -> None:
                 try:
-                    reader = self._init_reader_worker()
+                    reader = self._init_reader_worker(allow_download=allow_download)
                     outcome["reader"] = reader
                     # Adopt a late success: if the caller already gave up waiting,
                     # a later request can still use this reader instead of the
